@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+<title>Flow Threads</title>
+<style>
+  :root{ --fg:#eaf3ff; }
+  *{margin:0;padding:0;box-sizing:border-box}
+  html,body{background:#02040a;color:var(--fg);overflow-x:hidden}
+  #gl{position:fixed;inset:0;width:100vw;height:100vh;z-index:0;display:block}
+  #scroll{position:relative;z-index:1;height:500vh;pointer-events:none}
+  .stage{position:fixed;inset:0;z-index:2;pointer-events:none}
+  .scene{position:absolute;left:0;right:0;top:50%;transform:translateY(-50%);padding:0 8vw;
+    opacity:0;will-change:opacity,transform;mix-blend-mode:screen}
+  .scene .idx{font-family:"Courier New",monospace;letter-spacing:.5em;font-size:12px;
+    color:#86e6c8;text-transform:uppercase;margin-bottom:18px;opacity:.85}
+  .scene h1{font-family:Georgia,"Times New Roman",serif;font-weight:400;
+    font-size:clamp(40px,9vw,118px);line-height:.96;letter-spacing:-.01em;text-shadow:0 2px 60px rgba(0,0,0,.6)}
+  .scene p{margin-top:22px;max-width:46ch;font-family:Georgia,serif;font-size:clamp(15px,2vw,19px);line-height:1.6;opacity:.85}
+  .scene.right{text-align:right}.scene.right p{margin-left:auto}
+  .hud{position:fixed;z-index:5;font-family:"Courier New",monospace;font-size:11px;letter-spacing:.35em;color:#86e6c8;text-transform:uppercase}
+  .hud.tl{top:22px;left:24px}.hud.tr{top:22px;right:24px;opacity:.6}
+  .progress{position:fixed;left:24px;bottom:26px;z-index:5;width:150px;height:1px;background:rgba(134,230,200,.2)}
+  .progress i{display:block;height:100%;width:0;background:#86e6c8;box-shadow:0 0 10px #86e6c8}
+  #load{position:fixed;inset:0;z-index:20;background:#02040a;display:flex;align-items:center;justify-content:center;
+    transition:opacity 1s;font-family:"Courier New",monospace;letter-spacing:.5em;font-size:12px;color:#4f7a6c;text-transform:uppercase}
+</style>
+</head>
+<body>
+  <canvas id="gl"></canvas>
+  <div id="scroll"></div>
+
+  <div class="stage">
+    <section class="scene" data-t="0.05"><div class="idx">00 / Current</div><h1>빛이 흐르는<br>공간.</h1><p>스크롤하면 흐름을 통과합니다.</p></section>
+    <section class="scene right" data-t="0.36"><div class="idx">01 / Curl</div><h1>유영</h1><p>수천 가닥이 컬-노이즈 흐름장을 따라 떠다닙니다.</p></section>
+    <section class="scene" data-t="0.64"><div class="idx">02 / Aurora</div><h1>번짐</h1><p>가산 블렌딩으로 겹친 빛이 오로라처럼 섞입니다.</p></section>
+    <section class="scene right" data-t="0.92" style="text-align:center"><div class="idx" style="margin-bottom:14px">FIN</div><h1 style="font-size:clamp(30px,6vw,68px)">정적.</h1></section>
+  </div>
+
+  <div class="hud tl">FLOW — THREADS</div>
+  <div class="hud tr">WEBGL · CURL NOISE</div>
+  <div class="progress"><i id="pbar"></i></div>
+  <div id="load">tracing the current</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+(function(){
+  const canvas=document.getElementById('gl');
+  const renderer=new THREE.WebGLRenderer({canvas,antialias:false});
+  const DPR=Math.min(window.devicePixelRatio||1,1.6);
+  renderer.setPixelRatio(DPR); renderer.setClearColor(0x02040a,1);
+  const reduce=matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  const scene=new THREE.Scene();
+  const camera=new THREE.PerspectiveCamera(64,1,0.1,900);
+
+  // ---------- value noise + curl (CPU, init only) ----------
+  function hash(i,j,k){let n=(i*157+j*113+k*271)|0;n=(n<<13)^n;
+    return 1-(((n*(n*n*15731+789221)+1376312589)&0x7fffffff)/1073741824);}
+  function sm(t){return t*t*(3-2*t);}
+  function vnoise(x,y,z){
+    const i=Math.floor(x),j=Math.floor(y),k=Math.floor(z);
+    const fx=x-i,fy=y-j,fz=z-k,u=sm(fx),v=sm(fy),w=sm(fz);
+    function L(a,b,t){return a+(b-a)*t;}
+    const c000=hash(i,j,k),c100=hash(i+1,j,k),c010=hash(i,j+1,k),c110=hash(i+1,j+1,k);
+    const c001=hash(i,j,k+1),c101=hash(i+1,j,k+1),c011=hash(i,j+1,k+1),c111=hash(i+1,j+1,k+1);
+    return L(L(L(c000,c100,u),L(c010,c110,u),v),L(L(c001,c101,u),L(c011,c111,u),v),w);
+  }
+  const FREQ=0.018, EPS=0.6;
+  function pot(x,y,z){return [vnoise(x,y,z),vnoise(x+31.4,y+12.7,z+9.2),vnoise(x-7.3,y+22.1,z-15.6)];}
+  function curl(x,y,z){
+    const px0=pot(x,y-EPS,z),px1=pot(x,y+EPS,z),py0=pot(x,y,z-EPS),py1=pot(x,y,z+EPS),pz0=pot(x-EPS,y,z),pz1=pot(x+EPS,y,z);
+    const cx=(px1[2]-px0[2])-(py1[1]-py0[1]);
+    const cy=(py1[0]-py0[0])-(pz1[2]-pz0[2]);
+    const cz=(pz1[1]-pz0[1])-(px1[0]-px0[0]);
+    return [cx,cy,cz];
+  }
+  function hsl(h,s,l){h/=360;function f(n){const k=(n+h*12)%12;return l-s*Math.min(l,1-l)*Math.max(-1,Math.min(k-3,9-k,1));}
+    return [f(0),f(8),f(4)];}
+
+  // ---------- trace streamlines once, build one LineSegments ----------
+  const N=2000, K=20, STEP=3.2, R=70, ZMIN=-260, ZMAX=30;
+  const vertsPerLine=2*(K-1), total=N*vertsPerLine;
+  const pos=new Float32Array(total*3), along=new Float32Array(total), colr=new Float32Array(total*3);
+  let vi=0;
+  for(let n=0;n<N;n++){
+    let x=(Math.random()*2-1)*R, y=(Math.random()*2-1)*R, z=ZMIN+Math.random()*(ZMAX-ZMIN);
+    const hue=140+150*(0.5+0.5*vnoise(x*0.01,y*0.01,z*0.01)); // aurora band: green->cyan->violet->magenta
+    const c=hsl(hue,0.7,0.6);
+    const pts=[];
+    for(let k=0;k<K;k++){
+      pts.push(x,y,z);
+      let v=curl(x*FREQ,y*FREQ,z*FREQ);
+      const m=Math.hypot(v[0],v[1],v[2])||1;
+      x+=v[0]/m*STEP; y+=v[1]/m*STEP; z+=v[2]/m*STEP;
+    }
+    for(let s=0;s<K-1;s++){
+      for(let e=0;e<2;e++){
+        const p=s+e;
+        pos[vi*3]=pts[p*3];pos[vi*3+1]=pts[p*3+1];pos[vi*3+2]=pts[p*3+2];
+        along[vi]=p/(K-1);
+        colr[vi*3]=c[0];colr[vi*3+1]=c[1];colr[vi*3+2]=c[2];
+        vi++;
+      }
+    }
+  }
+  const geo=new THREE.BufferGeometry();
+  geo.setAttribute('position',new THREE.BufferAttribute(pos,3));
+  geo.setAttribute('aAlong',new THREE.BufferAttribute(along,1));
+  geo.setAttribute('aColor',new THREE.BufferAttribute(colr,3));
+  const mat=new THREE.ShaderMaterial({transparent:true,depthWrite:false,depthTest:false,blending:THREE.AdditiveBlending,
+    uniforms:{uTime:{value:0},uReps:{value:2.0},uSpeed:{value:0.45}},
+    vertexShader:`
+      attribute float aAlong; attribute vec3 aColor; uniform float uTime;
+      varying float vA; varying vec3 vC; varying float vFade;
+      void main(){
+        vec3 p=position;
+        p+=vec3(sin(p.y*0.05+uTime*0.4),sin(p.z*0.05+uTime*0.3),sin(p.x*0.05+uTime*0.35))*1.2; // breathe
+        vA=aAlong; vC=aColor;
+        vec4 mv=modelViewMatrix*vec4(p,1.0);
+        vFade=clamp(1.0-(-mv.z)/320.0,0.04,1.0);
+        gl_Position=projectionMatrix*mv;
+      }`,
+    fragmentShader:`
+      varying float vA; varying vec3 vC; varying float vFade; uniform float uTime; uniform float uReps; uniform float uSpeed;
+      void main(){
+        float edge=smoothstep(0.0,0.08,vA)*smoothstep(1.0,0.9,vA);
+        float f=fract(vA*uReps - uTime*uSpeed);
+        float pulse=smoothstep(0.0,0.12,f)*(1.0-smoothstep(0.12,0.42,f));
+        float b=(0.10+pulse*1.15)*edge*vFade;
+        gl_FragColor=vec4(vC*b,1.0);
+      }`});
+  const threads=new THREE.LineSegments(geo,mat);
+  const grp=new THREE.Group(); grp.add(threads); scene.add(grp);
+
+  // distant soft glow (faux bloom)
+  function softTex(){const c=document.createElement('canvas');c.width=c.height=64;const x=c.getContext('2d');
+    const g=x.createRadialGradient(32,32,0,32,32,32);g.addColorStop(0,'rgba(255,255,255,1)');g.addColorStop(1,'rgba(255,255,255,0)');
+    x.fillStyle=g;x.fillRect(0,0,64,64);return new THREE.CanvasTexture(c);}
+  const bloom=new THREE.Sprite(new THREE.SpriteMaterial({map:softTex(),color:0x4fd6b0,transparent:true,depthWrite:false,depthTest:false,blending:THREE.AdditiveBlending,opacity:0.35}));
+  bloom.scale.set(140,140,1); bloom.position.set(0,0,-240); scene.add(bloom);
+
+  // camera path through the flow
+  const spots=[ new THREE.Vector3(0,0,25), new THREE.Vector3(8,4,-40), new THREE.Vector3(-8,-3,-110),
+                new THREE.Vector3(6,3,-185), new THREE.Vector3(0,0,-250) ];
+  const camCurve=new THREE.CatmullRomCurve3(spots.slice());
+  const lookCurve=new THREE.CatmullRomCurve3(spots.map(s=>new THREE.Vector3(s.x*0.4,s.y*0.4,s.z-60)));
+
+  // post: subtle CA + vignette + grain
+  let rt=new THREE.WebGLRenderTarget(2,2);
+  const postScene=new THREE.Scene(), postCam=new THREE.OrthographicCamera(-1,1,1,-1,0,1);
+  const postMat=new THREE.ShaderMaterial({uniforms:{tDiffuse:{value:null},uAmt:{value:0},uTime:{value:0}},
+    vertexShader:`varying vec2 vUv;void main(){vUv=uv;gl_Position=vec4(position,1.0);}`,
+    fragmentShader:`varying vec2 vUv;uniform sampler2D tDiffuse;uniform float uAmt;uniform float uTime;
+      float rnd(vec2 p){return fract(sin(dot(p,vec2(12.9898,78.233)))*43758.5453);}
+      void main(){vec2 d=vUv-0.5;float r2=dot(d,d);vec2 o=d*(uAmt*(0.6+r2*1.8));
+        vec3 c=vec3(texture2D(tDiffuse,vUv+o).r,texture2D(tDiffuse,vUv).g,texture2D(tDiffuse,vUv-o).b);
+        c*=1.0-r2*0.55; c+=(rnd(vUv*uTime)-0.5)*0.025; gl_FragColor=vec4(c,1.0);}`});
+  postScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2,2),postMat));
+
+  function resize(){const w=innerWidth,h=innerHeight;renderer.setSize(w,h,false);
+    camera.aspect=w/h;camera.updateProjectionMatrix();rt.setSize(Math.floor(w*DPR),Math.floor(h*DPR));}
+  addEventListener('resize',resize);resize();
+
+  let ptr={x:0,y:0};
+  addEventListener('pointermove',e=>{ptr.x=e.clientX/innerWidth*2-1;ptr.y=e.clientY/innerHeight*2-1;});
+
+  const scenesEl=[...document.querySelectorAll('.scene')],pbar=document.getElementById('pbar');
+  const sp2=()=>{const m=document.getElementById('scroll').offsetHeight-innerHeight;return Math.min(1,Math.max(0,scrollY/Math.max(1,m)));};
+
+  let p=0,prev=0,ab=0,t0=performance.now();
+  function tick(){requestAnimationFrame(tick);
+    const t=(performance.now()-t0)*0.001*(reduce?0.3:1);
+    const target=sp2(); p+=(target-p)*0.08; const vel=Math.abs(p-prev); prev=p;
+    mat.uniforms.uTime.value=t; postMat.uniforms.uTime.value=t;
+
+    // field slowly bends
+    grp.rotation.y=t*(reduce?0.006:0.03)+Math.sin(t*0.1)*0.12;
+    grp.rotation.z=Math.sin(t*0.07)*0.07;
+
+    const cp=camCurve.getPoint(p);
+    cp.x+=Math.sin(t*0.5)*0.8+ptr.x*2.0; cp.y+=Math.cos(t*0.4)*0.6-ptr.y*1.4;
+    camera.position.lerp(cp,0.1);
+    camera.lookAt(lookCurve.getPoint(p));
+    bloom.material.opacity=0.3+0.1*Math.sin(t*0.6);
+
+    ab+=((0.003+vel*1.6)-ab)*0.1; postMat.uniforms.uAmt.value=ab;
+
+    scenesEl.forEach(s=>{const st=parseFloat(s.dataset.t),o=Math.max(0,1-Math.abs(p-st)/0.1);
+      s.style.opacity=o;s.style.transform=`translateY(calc(-50% + ${(p-st)*120}px))`;});
+    pbar.style.width=(p*100)+'%';
+
+    renderer.setRenderTarget(rt);renderer.render(scene,camera);renderer.setRenderTarget(null);
+    postMat.uniforms.tDiffuse.value=rt.texture;renderer.render(postScene,postCam);
+  }
+  const load=document.getElementById('load');setTimeout(()=>{load.style.opacity='0';setTimeout(()=>load.remove(),1000);},600);
+  tick();
+})();
+</script>
+</body>
+</html>
